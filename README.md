@@ -9,7 +9,7 @@
 - `firestore.rules` (جوه `isAdmin()`)
 
 ## 2) إعداد Firebase Console (مشروع `chatka-c1bc6`)
-ادخل https://console.firebase.google.com واختار مشروع **chatka-c1bc6**.
+ادخل https://console.fir**.
 
 ### أ) تفعيل تسجيل الدخول
 من القائمة الجانبية: **Authentication** ← **Sign-in method**:
