@@ -87,6 +87,11 @@ const T = {
     loginToReply: "سجّل دخول عشان ترد على التعليق",
     deletedParent: "تم حذف التعليق الأصلي",
     prev: "السابق", next: "التالي", userFallback: "مستخدم",
+    // downloads counter & static pages
+    downloadsWord: "تحميل", preparing: "جاري التحضير...", secUnit: "ث",
+    dlStarted: "تم بدء التحميل",
+    privacyTitle: "سياسة الخصوصية", aboutTitle: "من نحن", contactTitle: "اتصل بنا",
+    copyEmail: "نسخ الإيميل", emailCopied: "تم نسخ البريد الإلكتروني", sendEmail: "راسلنا بالإيميل",
     // errors
     errGeneric: "حصلت مشكلة: ",
     errBadCred: "الإيميل أو كلمة السر غلط",
@@ -180,6 +185,11 @@ const T = {
     loginToReply: "Sign in to reply to this comment",
     deletedParent: "Original comment deleted",
     prev: "Previous", next: "Next", userFallback: "User",
+    // downloads counter & static pages
+    downloadsWord: "downloads", preparing: "Preparing...", secUnit: "s",
+    dlStarted: "Download started",
+    privacyTitle: "Privacy Policy", aboutTitle: "About Us", contactTitle: "Contact Us",
+    copyEmail: "Copy email", emailCopied: "Email copied", sendEmail: "Email us",
     // errors
     errGeneric: "Error: ",
     errBadCred: "Wrong email or password",
@@ -201,6 +211,8 @@ let lang = read("forge-lang") === "en" ? "en" : "ar";
 let apps = null, failed = false, featuredId = "", q = "", filter = "all", catFilter = "all";
 let currentUser = null, myProfile = null, sharedImgbbKey = "", authReady = false;
 let myDownloads = new Map(), mySubmissions = [];
+let downloadCounts = new Map();
+const downloadingIds = new Set();
 let libTab = "favorites";
 let menuOpen = false, notifOpen = false;
 let activeAppId = null, activeViewKey = "";
@@ -560,32 +572,191 @@ function askConfirm(message, onYes) {
 // ==================== Store Views ====================
 const chip = a => h("span", { class: "chip " + (a.status === "available" ? "available" : "dev") }, t(a.status === "available" ? "available" : "dev"));
 
-const dlButton = a => a.status === "available" && safeUrl(a.downloadUrl)
-  ? h("a", {
-    class: "btn primary big",
-    href: a.downloadUrl,
-    rel: "noopener",
-    onclick: () => { recordDownload(a, true); }
-  }, icon("download"), t("download"))
-  : h("button", { class: "btn big", disabled: true }, icon("construction"), t("soon"));
+const getContactEmail = () => (window.CONTACT_EMAIL || window.ADMIN_EMAIL || "").trim();
 
-// كارت برنامج مضغوط للشريط الأفقي مع قلب المفضلة واسم الناشر
+function parseSizeMB(raw) {
+  if (raw == null || raw === "") return 0;
+  const arabicDigits = "٠١٢٣٤٥٦٧٨٩";
+  const normalized = String(raw).replace(/[٠-٩]/g, d => String(arabicDigits.indexOf(d))).replace(/,/g, ".").trim();
+  const m = normalized.match(/(\d+(?:\.\d+)?)\s*(gb|g\.b|جيجا|ج\.ب|mb|m\.b|ميجا|م\.ب|kb|k\.b|كيلو|ك\.ب)?/i);
+  if (!m) return 0;
+  const val = parseFloat(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  const unit = (m[2] || "mb").toLowerCase();
+  if (/^(gb|g\.b|جيجا|ج\.ب)$/.test(unit)) return Math.round(val * 1024 * 10) / 10;
+  if (/^(kb|k\.b|كيلو|ك\.ب)$/.test(unit)) return Math.max(0.1, Math.round((val / 1024) * 10) / 10);
+  return Math.round(val * 10) / 10;
+}
+
+function downloadDelaySec(sizeMB) {
+  if (sizeMB >= 10 && sizeMB <= 60) return 3;
+  if (sizeMB > 60 && sizeMB <= 100) return 5;
+  if (sizeMB > 100 && sizeMB <= 200) return 7;
+  if (sizeMB > 200) return 7;
+  return 3;
+}
+
+function syncDownloadCounts() {
+  document.querySelectorAll(".dl-count[data-dl-id]").forEach(el => {
+    const id = el.getAttribute("data-dl-id");
+    const count = downloadCounts.get(id) ?? 0;
+    const numEl = el.querySelector(".dl-num");
+    if (numEl) numEl.textContent = String(count);
+  });
+}
+
+function dlCountBadge(a, cls = "") {
+  const count = downloadCounts.get(a.id) ?? 0;
+  return h("span", {
+    class: "dl-count" + (cls ? " " + cls : ""),
+    "data-dl-id": a.id,
+    "data-id": a.id,
+    "aria-label": count + " " + t("downloadsWord")
+  },
+    h("span", { class: "dl-arrow", "aria-hidden": "true" }, "⬇"),
+    h("span", { class: "dl-num" }, String(count)),
+    h("span", { class: "dl-word" }, t("downloadsWord")));
+}
+
+async function incrementPublicDownload(appId) {
+  if (!appId) return;
+  try {
+    await F.setDoc(F.doc(db, "downloads", appId), {
+      count: F.increment(1)
+    }, { merge: true });
+  } catch (e) {
+    console.error("downloads increment", e);
+    toast(authErr(e));
+  }
+}
+
+function triggerFileDownload(url) {
+  const aEl = document.createElement("a");
+  aEl.href = url;
+  aEl.rel = "noopener";
+  aEl.target = "_blank";
+  aEl.style.display = "none";
+  document.body.appendChild(aEl);
+  aEl.click();
+  aEl.remove();
+}
+
+function startTimedDownload(a, btn, compact) {
+  const url = safeUrl(a.downloadUrl);
+  if (!url || btn.disabled || downloadingIds.has(a.id)) return;
+  const sizeMB = parseSizeMB(a.size);
+  const totalSec = downloadDelaySec(sizeMB);
+
+  downloadingIds.add(a.id);
+  btn.disabled = true;
+  btn.classList.add("is-loading");
+  btn.setAttribute("aria-busy", "true");
+
+  const bar = btn.querySelector(".dl-bar");
+  const label = btn.querySelector(".dl-label");
+  let remaining = totalSec;
+
+  const paintLabel = sec => {
+    label.replaceChildren(
+      icon("download", compact ? "sm" : ""),
+      t("preparing") + " " + sec + t("secUnit"));
+  };
+  if (bar) {
+    bar.style.transition = "none";
+    bar.style.width = "0%";
+    void bar.offsetWidth;
+    bar.style.transition = "width " + totalSec + "s linear";
+    bar.style.width = "100%";
+  }
+  paintLabel(remaining);
+
+  const timer = setInterval(async () => {
+    remaining -= 1;
+    if (remaining > 0) {
+      paintLabel(remaining);
+      return;
+    }
+    clearInterval(timer);
+    triggerFileDownload(url);
+    await Promise.allSettled([
+      incrementPublicDownload(a.id),
+      recordDownload(a, true)
+    ]);
+    label.replaceChildren(icon("check_circle", compact ? "sm" : ""), t("dlStarted"));
+    toast(t("dlStarted"));
+    setTimeout(() => {
+      downloadingIds.delete(a.id);
+      if (bar) {
+        bar.style.transition = "none";
+        bar.style.width = "0%";
+      }
+      btn.disabled = false;
+      btn.classList.remove("is-loading");
+      btn.removeAttribute("aria-busy");
+      label.replaceChildren(icon("download", compact ? "sm" : ""), t("download"));
+    }, 1500);
+  }, 1000);
+}
+
+const dlButton = (a, compact = false) => {
+  const url = safeUrl(a.downloadUrl);
+  const sizeMB = parseSizeMB(a.size);
+  const btnCls = compact ? "btn primary card-dl-btn dl-btn" : "btn primary big dl-btn";
+  const btn = a.status === "available" && url
+    ? h("button", {
+      type: "button",
+      class: btnCls,
+      "data-id": a.id,
+      "data-size": String(sizeMB),
+      "data-url": url,
+      onclick: e => {
+        e.preventDefault();
+        e.stopPropagation();
+        startTimedDownload(a, btn, compact);
+      }
+    },
+      h("span", { class: "dl-bar", "aria-hidden": "true" }),
+      h("span", { class: "dl-label" }, icon("download", compact ? "sm" : ""), t("download")))
+    : h("button", {
+      type: "button",
+      class: compact ? "btn card-dl-btn dl-btn" : "btn big dl-btn",
+      "data-id": a.id,
+      "data-size": String(sizeMB),
+      "data-url": "",
+      disabled: true
+    }, icon("construction", compact ? "sm" : ""), t(compact ? "dev" : "soon"));
+
+  return h("div", { class: "dl-wrap" + (compact ? " card-dl-wrap" : "") },
+    btn,
+    dlCountBadge(a));
+};
+
+// كارت برنامج مع عداد التحميلات المباشر وزر التحميل بالعد التنازلي
 function card(a) {
   const cat = displayCat(a);
-  return h("a", { class: "card", href: href(a), draggable: "false" },
-    h("div", { class: "top" },
-      appIcon(a, "sm-icon"),
-      h("div", { class: "card-head" },
-        h("h3", {}, loc(a, "name")),
-        h("div", { class: "card-chips" },
-          chip(a),
-          cat && h("span", { class: "card-cat" }, cat))),
-      favButton(a, "card-fav")),
-    h("p", { class: "card-desc" }, loc(a, "short")),
-    a.publisherName && h("div", { class: "card-pub" }, icon("person", "sm"), h("span", {}, a.publisherName)),
-    h("div", { class: "card-foot" },
-      ratingBadge(a),
-      a.size && h("span", { class: "card-size" }, h("bdi", {}, a.size))));
+  const sizeMB = parseSizeMB(a.size);
+  const url = safeUrl(a.downloadUrl);
+  return h("article", {
+    class: "card",
+    "data-id": a.id,
+    "data-size": String(sizeMB),
+    "data-url": url
+  },
+    h("a", { class: "card-link", href: href(a), draggable: "false" },
+      h("div", { class: "top" },
+        appIcon(a, "sm-icon"),
+        h("div", { class: "card-head" },
+          h("h3", {}, loc(a, "name")),
+          h("div", { class: "card-chips" },
+            chip(a),
+            cat && h("span", { class: "card-cat" }, cat)))),
+      h("p", { class: "card-desc" }, loc(a, "short")),
+      a.publisherName && h("div", { class: "card-pub" }, icon("person", "sm"), h("span", {}, a.publisherName)),
+      h("div", { class: "card-foot" },
+        ratingBadge(a),
+        a.size && h("span", { class: "card-size" }, h("bdi", {}, a.size)))),
+    favButton(a, "card-fav"),
+    h("div", { class: "card-dl-row" }, dlButton(a, true)));
 }
 
 function setupCarousel(strip, prevBtn, nextBtn) {
@@ -669,7 +840,14 @@ function hero() {
   const a = apps && (apps.find(x => x.id === featuredId) || apps.find(x => x.status === "available"));
   if (!a || q) return null;
   const shot = (a.images || []).find(safeUrl);
-  return h("section", { class: "hero" + (shot ? "" : " noshot") },
+  const sizeMB = parseSizeMB(a.size);
+  const url = safeUrl(a.downloadUrl);
+  return h("section", {
+    class: "hero" + (shot ? "" : " noshot"),
+    "data-id": a.id,
+    "data-size": String(sizeMB),
+    "data-url": url
+  },
     h("div", {},
       h("div", { class: "tag" }, icon("star", "sm fill active"), t("featured"), ratingBadge(a, "hero-rb")),
       h("div", { class: "row" }, appIcon(a, "lg"), h("h1", {}, loc(a, "name"))),
@@ -1364,7 +1542,12 @@ function detail(id) {
   const headBadge = Object.assign(ratingBadge(a), { id: "detailRatingBadge" });
   const cat = displayCat(a);
 
-  view.replaceChildren(h("article", { class: "detail" },
+  view.replaceChildren(h("article", {
+    class: "detail",
+    "data-id": a.id,
+    "data-size": String(parseSizeMB(a.size)),
+    "data-url": safeUrl(a.downloadUrl)
+  },
     h("div", {}, back),
     h("div", { class: "head" }, appIcon(a, "lg"),
       h("div", {},
@@ -1396,6 +1579,97 @@ function detail(id) {
   renderCommentForm();
 }
 
+// ==================== Static Info Pages ====================
+function staticPageView(kind) {
+  const view = $("view");
+  const back = h("a", { class: "btn", href: "#/" }, icon("arrow_back", "flip"), t("back"));
+  const email = getContactEmail();
+  const isEn = lang === "en";
+
+  if (kind === "privacy") {
+    return view.replaceChildren(h("section", { class: "panel info-page" },
+      h("div", {}, back),
+      h("h1", {}, icon("shield"), t("privacyTitle")),
+      isEn ? [
+        h("p", {}, "At Forge, we respect your privacy and collect only the minimum data needed to run the digital tools store reliably."),
+        h("h2", {}, "What data we store"),
+        h("ul", {},
+          h("li", {}, "Account data (only if you sign in): your display name, email, and profile picture via Firebase Authentication."),
+          h("li", {}, "Community activity: your favorites, ratings, comments, replies, and app submissions stored in Cloud Firestore."),
+          h("li", {}, "Public download counts: only an anonymous numeric counter per product inside the downloads collection — no IP tracking or personal profile is attached to guest downloads.")),
+        h("h2", {}, "Third-party services"),
+        h("p", {}, "We use Google Firebase for authentication and database storage. External download links are hosted on the providers specified for each product, and you should review their policies when leaving Forge."),
+        h("h2", {}, "Data control & deletion"),
+        h("p", {}, "You can delete your own comments, pending submissions, or request full removal of your account data anytime by contacting us.")
+      ] : [
+        h("p", {}, "في Forge نحترم خصوصيتك ونلتزم بجمع أقل قدر ممكن من البيانات اللازمة لتشغيل متجر الأدوات والمنتجات الرقمية بكفاءة وأمان."),
+        h("h2", {}, "البيانات التي نجمعها"),
+        h("ul", {},
+          h("li", {}, "بيانات الحساب (في حال تسجيل الدخول فقط): الاسم الظاهر، البريد الإلكتروني، وصورة الحساب عبر Firebase Authentication."),
+          h("li", {}, "تفاعلاتك داخل المتجر: المفضلة، التقييمات، التعليقات والردود، وطلبات نشر التطبيقات المحفوظة في Cloud Firestore."),
+          h("li", {}, "عداد التحميلات العام: يتم حفظ رقم عددي مجهول الهوية فقط لكل منتج داخل قاعدة البيانات لحساب عدد مرات التحميل بدون ربطه بأي بيانات شخصية للزائر.")),
+        h("h2", {}, "الخدمات الخارجية"),
+        h("p", {}, "يعتمد الموقع على خدمات Google Firebase لإدارة الدخول وتخزين البيانات. كما تُستضاف بعض ملفات التحميل على روابط خارجية موثوقة خاصة بكل أداة، ويُفضّل مراجعة سياسة كل مزوّد عند مغادرة الموقع."),
+        h("h2", {}, "حذف بياناتك والتحكم بها"),
+        h("p", {}, "يمكنك تعديل بيانات حسابك أو حذف تعليقاتك وطلباتك في أي وقت. ولطلب حذف حسابك أو أي استفسار حول الخصوصية، تواصل معنا عبر صفحة اتصل بنا.")
+      ]));
+  }
+
+  if (kind === "about") {
+    return view.replaceChildren(h("section", { class: "panel info-page" },
+      h("div", {}, back),
+      h("h1", {}, icon("info"), t("aboutTitle")),
+      isEn ? [
+        h("p", {}, "Forge is a curated hub for lightweight, practical, and free digital tools and software built with user privacy in mind."),
+        h("h2", {}, "Our mission"),
+        h("p", {}, "We focus on fast, clean utilities that solve real everyday problems without bloat, forced clutter, or unnecessary tracking."),
+        h("h2", {}, "What we offer"),
+        h("ul", {},
+          h("li", {}, "Clear product pages with version info, file sizes, screenshots, and real user ratings."),
+          h("li", {}, "Live download counters and organized categories for tools, games, education, entertainment, and productivity."),
+          h("li", {}, "Community publishing: developers can submit their own digital tools for review and listing on Forge."))
+      ] : [
+        h("p", {}, "Forge هو متجر عربي مبسّط يجمع الأدوات والمنتجات الرقمية الخفيفة والعملية والمجانية، مع تركيز أساسي على السرعة واحترام خصوصية المستخدم."),
+        h("h2", {}, "رسالتنا"),
+        h("p", {}, "هدفنا توفير برامج وأدوات رقمية واضحة وخالية من التعقيد والإعلانات المزعجة، تساعدك تنجز شغلك اليومي بسهولة ومن غير ما تستهلك موارد جهازك."),
+        h("h2", {}, "ماذا نقدّم في Forge؟"),
+        h("ul", {},
+          h("li", {}, "صفحات منظّمة لكل منتج تشمل الإصدار، الحجم، لقطات الشاشة، المميزات، وتقييمات المستخدمين الحقيقية."),
+          h("li", {}, "تصنيفات واضحة (أدوات، ألعاب، تعليم، ترفيه، إنتاجية) مع تحديث لحظي لعدد التحميلات."),
+          h("li", {}, "مساحة للمطوّرين لإرسال أدواتهم الرقمية ومراجعتها قبل نشرها ليستفيد منها الجميع."))
+      ]));
+  }
+
+  return view.replaceChildren(h("section", { class: "panel info-page" },
+    h("div", {}, back),
+    h("h1", {}, icon("mail"), t("contactTitle")),
+    isEn
+      ? h("p", {}, "Have a question, bug report, partnership idea, or want to submit a removal/privacy request? Reach out directly via email — we usually reply promptly.")
+      : h("p", {}, "عندك سؤال، ملاحظة على أداة، بلاغ عن رابط لا يعمل، أو طلب بخصوص الخصوصية أو نشر منتج رقمي؟ تواصل معنا مباشرة عبر البريد الإلكتروني وسنرد عليك في أقرب وقت."),
+    h("div", { class: "info-contact-box" },
+      icon("mail", "sm"),
+      email
+        ? h("a", { class: "info-contact-mail", href: "mailto:" + email }, email)
+        : h("span", { class: "small-note" }, isEn ? "Set window.CONTACT_EMAIL in index.html" : "حدد window.CONTACT_EMAIL في index.html"),
+      email && h("div", { class: "row", style: "margin-inline-start:auto" },
+        h("a", { class: "btn primary sm-btn", href: "mailto:" + email }, icon("send", "sm flip"), t("sendEmail")),
+        h("button", {
+          type: "button",
+          class: "btn sm-btn",
+          onclick: async () => {
+            try { await navigator.clipboard.writeText(email); toast(t("emailCopied")); }
+            catch { prompt(t("copyEmail"), email); }
+          }
+        }, icon("content_copy", "sm"), t("copyEmail")))),
+    h("h2", {}, isEn ? "When writing to us" : "لرد أسرع عند المراسلة"),
+    isEn ? h("ul", {},
+      h("li", {}, "Include the product name or link if you are reporting an issue."),
+      h("li", {}, "Attach a short description or screenshot if something is not working as expected."))
+      : h("ul", {},
+        h("li", {}, "اذكر اسم المنتج أو رابط صفحته لو بتبلّغ عن مشكلة أو تحديث."),
+        h("li", {}, "اكتب وصف مختصر للمشكلة أو الاقتراح عشان نقدر نساعدك بشكل أسرع."))));
+}
+
 // ==================== Router & Chrome ====================
 let lastHash = "";
 function render() {
@@ -1403,6 +1677,9 @@ function render() {
   const isProfile = location.hash === "#/profile";
   const isLibrary = location.hash === "#/library";
   const isSubmit = location.hash === "#/submit";
+  const isPrivacy = location.hash === "#/privacy";
+  const isAbout = location.hash === "#/about";
+  const isContact = location.hash === "#/contact";
   if (m) {
     detail(decodeURIComponent(m[1]));
   } else if (isProfile) {
@@ -1411,21 +1688,31 @@ function render() {
     clearDetailSubs(); activeViewKey = "library:" + lang; libraryView();
   } else if (isSubmit) {
     clearDetailSubs(); activeViewKey = "submit:" + lang; submitView();
+  } else if (isPrivacy) {
+    clearDetailSubs(); activeViewKey = "privacy:" + lang; staticPageView("privacy");
+  } else if (isAbout) {
+    clearDetailSubs(); activeViewKey = "about:" + lang; staticPageView("about");
+  } else if (isContact) {
+    clearDetailSubs(); activeViewKey = "contact:" + lang; staticPageView("contact");
   } else {
     clearDetailSubs(); activeViewKey = "home:" + lang; home();
   }
-  $("navHome").classList.toggle("active", !m && !isProfile && !isLibrary && !isSubmit && location.hash !== "#apps");
+  $("navHome").classList.toggle("active", !m && !isProfile && !isLibrary && !isSubmit && !isPrivacy && !isAbout && !isContact && location.hash !== "#apps");
   $("navApps").classList.toggle("active", location.hash === "#apps");
   const curApp = m && apps?.find(a => a.id === decodeURIComponent(m[1]));
   document.title = curApp ? loc(curApp, "name") + " — Forge"
     : isProfile ? t("profileTitle") + " — Forge"
     : isLibrary ? t("library") + " — Forge"
     : isSubmit ? t("submitTitle") + " — Forge"
+    : isPrivacy ? t("privacyTitle") + " — Forge"
+    : isAbout ? t("aboutTitle") + " — Forge"
+    : isContact ? t("contactTitle") + " — Forge"
     : "Forge";
   if (location.hash !== lastHash) {
     lastHash = location.hash;
     location.hash === "#apps" ? $("apps")?.scrollIntoView() : scrollTo(0, 0);
   }
+  syncDownloadCounts();
 }
 
 function chrome() {
@@ -1436,7 +1723,15 @@ function chrome() {
   $("q").placeholder = t("search"); $("q").setAttribute("aria-label", t("search"));
   $("langTxt").textContent = t("other");
   const ext = (url, ic, label) => safeUrl(url) && h("a", { href: url, target: "_blank", rel: "noopener" }, icon(ic), label);
-  $("links").replaceChildren(...[ext(window.GITHUB_URL, "code", "GitHub"), ext(window.TIKTOK_URL, "play_circle", t("tiktok"))].filter(Boolean));
+  const pageLink = (to, label) => h("a", { href: to }, label);
+  $("links").className = "footer-links";
+  $("links").replaceChildren(...[
+    pageLink("#/privacy", t("privacyTitle")),
+    pageLink("#/about", t("aboutTitle")),
+    pageLink("#/contact", t("contactTitle")),
+    ext(window.GITHUB_URL, "code", "GitHub"),
+    ext(window.TIKTOK_URL, "play_circle", t("tiktok"))
+  ].filter(Boolean));
   renderNotifArea();
   renderAuthArea();
 }
@@ -1450,7 +1745,7 @@ $("lang").onclick = () => {
 };
 $("q").oninput = e => {
   q = e.target.value;
-  if (location.hash.startsWith("#/app/") || location.hash === "#/profile" || location.hash === "#/library" || location.hash === "#/submit") location.hash = "#/";
+  if (location.hash.startsWith("#/app/") || ["#/profile", "#/library", "#/submit", "#/privacy", "#/about", "#/contact"].includes(location.hash)) location.hash = "#/";
   else { $("hero")?.replaceChildren(...[hero()].filter(Boolean)); results(); }
 };
 addEventListener("hashchange", render);
@@ -1508,6 +1803,15 @@ A.onAuthStateChanged(auth, async u => {
 });
 
 onSnapshotApps();
+onSnapshotDownloads();
+function onSnapshotDownloads() {
+  F.onSnapshot(F.collection(db, "downloads"),
+    s => {
+      downloadCounts = new Map(s.docs.map(d => [d.id, Math.max(0, Number(d.data()?.count) || 0)]));
+      syncDownloadCounts();
+    },
+    e => console.error("downloads listener", e));
+}
 function onSnapshotApps() {
   F.onSnapshot(F.query(F.collection(db, "apps"), F.where("hidden", "==", false)),
     s => {
@@ -1518,6 +1822,6 @@ function onSnapshotApps() {
     },
     e => { console.error(e); failed = true; render(); });
   F.onSnapshot(F.doc(db, "settings", "store"),
-    s => { featuredId = s.data()?.featuredId || ""; if (apps && !location.hash.startsWith("#/app/") && location.hash !== "#/profile" && location.hash !== "#/library" && location.hash !== "#/submit") render(); },
+    s => { featuredId = s.data()?.featuredId || ""; if (apps && !location.hash.startsWith("#/app/") && !["#/profile", "#/library", "#/submit", "#/privacy", "#/about", "#/contact"].includes(location.hash)) render(); },
     e => console.error(e));
 }
