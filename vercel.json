@@ -6,7 +6,7 @@
     "api/home.js": {
       "includeFiles": ["index.html"]
     }
-  }
+  
   "rewrites": [
     {
       "source": "/",
