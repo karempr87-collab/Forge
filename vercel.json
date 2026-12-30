@@ -11,7 +11,7 @@
     {
       "source": "/",
       "destination": "/api/home"
-    },
+    }
     {
       "source": "/app/:slug",
       "destination": "/api/app?slug=:slug"
