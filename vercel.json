@@ -1,8 +1,8 @@
-{
-  "functions": {
-    "api/app.js": {
-      "includeFiles": ["index.html"]
-    },
+"functions": {
+  "api/app.js": {
+    "includeFiles": "public/**"
+  }
+}
     "api/home.js": {
       "includeFiles": ["index.html"]
     }
