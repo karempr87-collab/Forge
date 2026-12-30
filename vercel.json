@@ -1,17 +1,17 @@
-"functions": {
-  "api/app.js": {
-    "includeFiles": "public/**"
-  }
-}
+{
+  "functions": {
+    "api/app.js": {
+      "includeFiles": "public/**"
+    },
     "api/home.js": {
-      "includeFiles": ["index.html"]
+      "includeFiles": "index.html"
     }
-  
+  },
   "rewrites": [
     {
       "source": "/",
       "destination": "/api/home"
-    }
+    },
     {
       "source": "/app/:slug",
       "destination": "/api/app?slug=:slug"
@@ -34,7 +34,7 @@
     },
     {
       "source": "/about",
-      "destination": "/index.html"
+      "source": "/index.html"
     },
     {
       "source": "/contact",
